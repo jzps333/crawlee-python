@@ -53,6 +53,8 @@ To start every session with a known set of cookies, for example a consent flag o
 
 A browser stores every cookie under a domain. A session cookie without a `domain` is set in the browser for the host of the request, so the browser doesn't send it after a redirect to another host.
 
+A `Cookie` header on the <ApiLink to="class/Request">`Request`</ApiLink> is merged into the browser cookies for the origin of the request. A header cookie wins over a session cookie with the same name. After the request, the header cookies are removed from the browser and don't reach the session, unless the server or the page changed them. Concurrent requests to the same host share these cookies in a shared browser context, so use `use_incognito_pages` when requests carry their own `Cookie` header.
+
 The first request receives a cookie in the browser. Crawlee merges it onto the session, so a later request on the same session sees it.
 
 <RunnableCodeBlock className="language-python" language="python">

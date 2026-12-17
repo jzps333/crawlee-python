@@ -10,6 +10,7 @@ from unittest import mock
 from unittest.mock import AsyncMock, Mock
 
 import pytest
+from playwright.async_api import BrowserContext, async_playwright
 
 from crawlee import (
     ConcurrencySettings,
@@ -810,8 +811,16 @@ async def test_cookie_header_is_removed_from_browser_after_request(
     server_url: URL,
     page_cookie: str | None,
     expected_later_cookies: dict[str, str],
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """The cookies of a `Cookie` request header are removed from the browser after the request, unless they changed."""
+    # Before Playwright 1.43, which the crawler still supports, `clear_cookies` takes no filters.
+    clear_all_cookies = BrowserContext.clear_cookies
+
+    async def clear_cookies_without_filters(self: BrowserContext) -> None:
+        await clear_all_cookies(self)
+
+    monkeypatch.setattr(BrowserContext, 'clear_cookies', clear_cookies_without_filters)
     session_pool = SessionPool(max_pool_size=1, create_session_settings={'cookies': {'consent': 'accepted'}})
     crawler = PlaywrightCrawler(session_pool=session_pool, max_request_retries=0)
     navigation_cookies: dict[str, dict[str, str]] = {}
@@ -838,6 +847,90 @@ async def test_cookie_header_is_removed_from_browser_after_request(
     assert {cookie['name']: cookie['value'] for cookie in sessions[1].cookies.get_cookies_as_dicts()} == (
         expected_later_cookies
     )
+
+
+@pytest.mark.parametrize(
+    ('start_path', 'replace_headers', 'expected_later_cookies'),
+    [
+        pytest.param('set_cookies?auth=1', False, {'auth': '1'}, id='cookie-set-again-by-server-is-kept'),
+        pytest.param('cookies', True, {}, id='headers-replaced-in-handler'),
+    ],
+)
+async def test_cookie_header_cleanup_after_request(
+    server_url: URL,
+    start_path: str,
+    *,
+    replace_headers: bool,
+    expected_later_cookies: dict[str, str],
+) -> None:
+    """Only the browser cookies set from the `Cookie` request header are removed, even if the server sets them again."""
+    crawler = PlaywrightCrawler(session_pool=SessionPool(max_pool_size=1), max_request_retries=0)
+    later_cookies: list[dict[str, str]] = []
+
+    @crawler.router.default_handler
+    async def request_handler(context: PlaywrightCrawlingContext) -> None:
+        assert context.session is not None
+        if context.request.label == 'later':
+            later_cookies.append((await context.response.json())['cookies'])
+            later_cookies.append(
+                {cookie['name']: cookie['value'] for cookie in context.session.cookies.get_cookies_as_dicts()}
+            )
+            return
+        if replace_headers:
+            context.request.headers = HttpHeaders()
+        await context.add_requests([Request.from_url(str(server_url / 'cookies' / 'later'), label='later')])
+
+    await crawler.run([Request.from_url(f'{server_url}{start_path}', headers={'Cookie': 'auth=1'})])
+
+    assert later_cookies == [expected_later_cookies, expected_later_cookies]
+
+
+async def test_cookie_header_cookie_replaces_browser_cookie_for_the_request(server_url: URL) -> None:
+    """Without sessions, a browser cookie that a `Cookie` request header cookie replaced is restored after it."""
+    crawler = PlaywrightCrawler(use_session_pool=False, max_request_retries=0)
+    navigation_cookies: dict[str | None, dict[str, str]] = {}
+
+    @crawler.router.default_handler
+    async def request_handler(context: PlaywrightCrawlingContext) -> None:
+        navigation_cookies[context.request.label] = (await context.response.json())['cookies']
+        if context.request.label is None:
+            await context.add_requests(
+                [Request.from_url(str(server_url / 'cookies'), headers={'Cookie': 'auth=2'}, label='header')]
+            )
+        elif context.request.label == 'header':
+            await context.add_requests([Request.from_url(str(server_url / 'cookies' / 'later'), label='later')])
+
+    await crawler.run([str((server_url / 'set_cookies').with_query(auth='1'))])
+
+    assert navigation_cookies == {None: {'auth': '1'}, 'header': {'auth': '2'}, 'later': {'auth': '1'}}
+
+
+@pytest.mark.parametrize('browser_cookie', [None, 'auth=0'])
+@pytest.mark.parametrize('first_removed', [0, 1])
+async def test_cookie_header_cookies_of_concurrent_requests_are_removed(
+    server_url: URL, browser_cookie: str | None, first_removed: int
+) -> None:
+    """When `Cookie` header cookies of concurrent requests replace each other, the browser cookie is restored."""
+    crawler = PlaywrightCrawler()
+    url = str(server_url / 'cookies')
+    async with async_playwright() as playwright:
+        browser = await playwright.chromium.launch()
+        page = await browser.new_page()
+        if browser_cookie:
+            await page.context.add_cookies([{'name': 'auth', 'value': '0', 'url': url}])
+        contexts = [
+            Mock(request=Request.from_url(url, headers={'Cookie': cookie_header}), page=page)
+            for cookie_header in ('auth=1', 'auth=2')
+        ]
+        for context in contexts:
+            await crawler._set_cookie_header_cookies(context, context.request.headers['cookie'])
+        for context in (contexts[first_removed], contexts[1 - first_removed]):
+            await crawler._remove_cookie_header_cookies(context)
+
+        browser_cookies = [f'{cookie["name"]}={cookie["value"]}' for cookie in await page.context.cookies(url)]
+        await browser.close()
+
+    assert browser_cookies == ([browser_cookie] if browser_cookie else [])
 
 
 async def test_rejected_cookie_header_cookie_is_logged_once(server_url: URL, caplog: pytest.LogCaptureFixture) -> None:
