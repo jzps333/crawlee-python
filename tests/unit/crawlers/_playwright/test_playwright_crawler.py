@@ -92,19 +92,32 @@ def test_cookies_from_header(cookie_header: str, expected: list[tuple[str, str]]
 
 
 async def test_cookie_header_is_not_copied_to_session() -> None:
-    """Unchanged cookies from the `Cookie` request header stay out of the session, changed ones are copied."""
+    """Unchanged cookies from the `Cookie` request header stay out of the session, changed ones are copied.
+
+    A cookie with the same name and value on another domain is not from the header, so it is copied too.
+    """
     session = Session(cookies={'consent': 'accepted'})
     browser_cookies = [
         {'name': 'consent', 'value': 'declined', 'domain': 'site.placeholder.com', 'path': '/'},
         {'name': 'theme', 'value': 'light', 'domain': 'site.placeholder.com', 'path': '/'},
         {'name': 'token', 'value': 'abc', 'domain': 'site.placeholder.com', 'path': '/'},
+        {'name': 'lang', 'value': 'en', 'domain': '.placeholder.com', 'path': '/'},
     ]
     page = mock.Mock()
     page.context.cookies = mock.AsyncMock(return_value=browser_cookies)
-    request = Request.from_url('https://site.placeholder.com/', headers={'Cookie': 'consent=declined; theme=dark'})
+    request = Request.from_url(
+        'https://site.placeholder.com/', headers={'Cookie': 'consent=declined; theme=dark; lang=en'}
+    )
     context = mock.Mock(session=session, page=page, request=request)
 
     await PlaywrightCrawler()._copy_browser_cookies_to_session(context)
 
-    session_cookies = {cookie['name']: cookie['value'] for cookie in session.cookies.get_cookies_as_dicts()}
-    assert session_cookies == {'consent': 'accepted', 'theme': 'light', 'token': 'abc'}
+    session_cookies = {
+        (cookie['name'], cookie['value'], cookie['domain']) for cookie in session.cookies.get_cookies_as_dicts()
+    }
+    assert session_cookies == {
+        ('consent', 'accepted', ''),
+        ('theme', 'light', 'site.placeholder.com'),
+        ('token', 'abc', 'site.placeholder.com'),
+        ('lang', 'en', '.placeholder.com'),
+    }
