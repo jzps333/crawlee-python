@@ -862,6 +862,42 @@ async def test_rejected_cookie_header_cookie_is_logged_once(server_url: URL, cap
     assert len(warnings) == 1
 
 
+@pytest.mark.parametrize(
+    'use_incognito_pages',
+    [
+        pytest.param(True, id='closed-page-context'),
+        pytest.param(False, id='closed-browser'),
+    ],
+)
+async def test_cookie_header_request_with_closed_browser_is_retried(
+    server_url: URL, *, use_incognito_pages: bool
+) -> None:
+    """A request with a `Cookie` header whose browser context is closed during the request is retried."""
+    crawler = PlaywrightCrawler(max_request_retries=1, use_incognito_pages=use_incognito_pages)
+    handled_urls: list[str] = []
+
+    @crawler.pre_navigation_hook
+    async def close_on_first_try(context: PlaywrightPreNavCrawlingContext) -> None:
+        if context.request.retry_count == 0:
+            if use_incognito_pages:
+                await context.page.context.close()
+            else:
+                browser = context.page.context.browser
+                assert browser is not None
+                await browser.close()
+
+    @crawler.router.default_handler
+    async def request_handler(context: PlaywrightCrawlingContext) -> None:
+        handled_urls.append(context.request.url)
+
+    stats = await crawler.run([Request.from_url(str(server_url / 'cookies'), headers={'Cookie': 'auth=secret'})])
+
+    assert stats.requests_finished + stats.requests_failed == 1
+    assert stats.retry_histogram == [0, 1]
+    if use_incognito_pages:
+        assert handled_urls == [str(server_url / 'cookies')]
+
+
 async def test_custom_fingerprint_uses_generator_options(server_url: URL) -> None:
     min_width = 300
     max_width = 600

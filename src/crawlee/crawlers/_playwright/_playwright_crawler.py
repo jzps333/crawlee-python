@@ -695,15 +695,19 @@ class PlaywrightCrawler(
     async def _remove_cookie_header_cookies(self, context: PlaywrightPreNavCrawlingContext) -> None:
         """Remove the cookies of the `Cookie` request header from the browser context, unless they changed.
 
-        In a shared browser context, later requests of other sessions would send them too otherwise.
+        In a shared browser context, later requests of other sessions would send them too otherwise. A closed or
+        crashed context has no cookies left to remove, so the request fails or is retried as without the header.
         """
         header_cookies = self._cookie_header_browser_cookies(context.request)
         if not header_cookies:
             return
-        for cookie in await self._get_cookies(context.page):
-            name, domain = cookie.get('name'), cookie.get('domain')
-            if name and domain and (name, cookie.get('value'), domain, cookie.get('path')) in header_cookies:
-                await context.page.context.clear_cookies(name=name, domain=domain, path='/')
+        try:
+            for cookie in await self._get_cookies(context.page):
+                name, domain = cookie.get('name'), cookie.get('domain')
+                if name and domain and (name, cookie.get('value'), domain, cookie.get('path')) in header_cookies:
+                    await context.page.context.clear_cookies(name=name, domain=domain, path='/')
+        except playwright.async_api.Error:
+            context.log.debug('The `Cookie` request header cookies were not removed: the browser context is closed')
 
 
 def _cookies_from_header(cookie_header: str) -> list[tuple[str, str]]:

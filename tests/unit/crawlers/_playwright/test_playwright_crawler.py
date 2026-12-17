@@ -92,10 +92,7 @@ def test_cookies_from_header(cookie_header: str, expected: list[tuple[str, str]]
 
 
 async def test_cookie_header_is_not_copied_to_session() -> None:
-    """Unchanged cookies from the `Cookie` request header stay out of the session, changed ones are copied.
-
-    A cookie with the same name and value on another domain is not from the header, so it is copied too.
-    """
+    """Unchanged `Cookie` header cookies stay out of the session; changed ones and other domains' cookies are copied."""
     session = Session(cookies={'consent': 'accepted'})
     browser_cookies = [
         {'name': 'consent', 'value': 'declined', 'domain': 'site.placeholder.com', 'path': '/'},
