@@ -10,7 +10,6 @@ from unittest import mock
 from unittest.mock import AsyncMock, Mock
 
 import pytest
-from playwright.async_api import BrowserContext, async_playwright
 
 from crawlee import (
     ConcurrencySettings,
@@ -761,11 +760,6 @@ async def test_session_cookie_without_domain_is_sent_on_navigation(server_url: U
     [
         pytest.param('theme=dark; lang=en', {'consent': 'accepted', 'theme': 'dark', 'lang': 'en'}, id='new-cookies'),
         pytest.param('consent=declined', {'consent': 'declined'}, id='same-name-as-session-cookie'),
-        pytest.param(
-            '__Host-token=abc; theme=dark',
-            {'consent': 'accepted', 'theme': 'dark'},
-            id='cookie-rejected-by-browser-is-skipped',
-        ),
     ],
 )
 async def test_cookie_header_is_merged_into_browser_cookies(
@@ -774,56 +768,10 @@ async def test_cookie_header_is_merged_into_browser_cookies(
     expected_cookies: dict[str, str],
 ) -> None:
     """A `Cookie` request header is sent with the session cookies, also on later requests of the page."""
-    session_pool = SessionPool(max_pool_size=1, create_session_settings={'cookies': {'consent': 'accepted'}})
-    crawler = PlaywrightCrawler(session_pool=session_pool, max_request_retries=0)
-    navigation_cookies: list[dict[str, str]] = []
-    fetch_cookies: list[dict[str, str]] = []
-    sessions: list[Session] = []
-
-    @crawler.router.default_handler
-    async def request_handler(context: PlaywrightCrawlingContext) -> None:
-        assert context.session is not None
-        sessions.append(context.session)
-        navigation_cookies.append((await context.response.json())['cookies'])
-        fetch_cookies.append(
-            await context.page.evaluate("async () => (await (await fetch('/cookies')).json()).cookies")
-        )
-
-    await crawler.run([Request.from_url(str(server_url / 'cookies'), headers={'Cookie': cookie_header})])
-
-    assert navigation_cookies == [expected_cookies]
-    assert fetch_cookies == [expected_cookies]
-    # Unchanged header cookies are not copied into the session of the request that carries them.
-    assert len(sessions) == 1
-    assert {cookie['name']: cookie['value'] for cookie in sessions[0].cookies.get_cookies_as_dicts()} == {
-        'consent': 'accepted'
-    }
-
-
-@pytest.mark.parametrize(
-    ('page_cookie', 'expected_later_cookies'),
-    [
-        pytest.param(None, {'consent': 'accepted'}, id='unchanged-cookie-is-removed'),
-        pytest.param('auth=renewed', {'consent': 'accepted', 'auth': 'renewed'}, id='changed-cookie-is-kept'),
-    ],
-)
-async def test_cookie_header_is_removed_from_browser_after_request(
-    server_url: URL,
-    page_cookie: str | None,
-    expected_later_cookies: dict[str, str],
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """The cookies of a `Cookie` request header are removed from the browser after the request, unless they changed."""
-    # Before Playwright 1.43, which the crawler still supports, `clear_cookies` takes no filters.
-    clear_all_cookies = BrowserContext.clear_cookies
-
-    async def clear_cookies_without_filters(self: BrowserContext) -> None:
-        await clear_all_cookies(self)
-
-    monkeypatch.setattr(BrowserContext, 'clear_cookies', clear_cookies_without_filters)
-    session_pool = SessionPool(max_pool_size=1, create_session_settings={'cookies': {'consent': 'accepted'}})
-    crawler = PlaywrightCrawler(session_pool=session_pool, max_request_retries=0)
+    session_pool = SessionPool(max_pool_size=2, create_session_settings={'cookies': {'consent': 'accepted'}})
+    crawler = PlaywrightCrawler(session_pool=session_pool, use_incognito_pages=True, max_request_retries=0)
     navigation_cookies: dict[str, dict[str, str]] = {}
+    fetch_cookies: dict[str, dict[str, str]] = {}
     sessions: list[Session] = []
 
     @crawler.router.default_handler
@@ -831,164 +779,92 @@ async def test_cookie_header_is_removed_from_browser_after_request(
         assert context.session is not None
         sessions.append(context.session)
         navigation_cookies[context.request.url] = (await context.response.json())['cookies']
-        if 'Cookie' in context.request.headers:
-            if page_cookie:
-                await context.page.evaluate(f"() => {{ document.cookie = '{page_cookie}; path=/' }}")
-            # The later request has no `Cookie` header and starts only after this one.
-            await context.add_requests([str(server_url / 'cookies' / 'later')])
+        fetch_cookies[context.request.url] = await context.page.evaluate(
+            "async () => (await (await fetch('/cookies')).json()).cookies"
+        )
 
-    await crawler.run([Request.from_url(str(server_url / 'cookies'), headers={'Cookie': 'auth=secret'})])
+    header_url = str(server_url / 'cookies')
+    # A concurrent request without the header, on another host.
+    other_url = str(server_url.with_host('localhost') / 'cookies')
+    await crawler.run([Request.from_url(header_url, headers={'Cookie': cookie_header}), other_url])
 
-    assert navigation_cookies == {
-        str(server_url / 'cookies'): {'consent': 'accepted', 'auth': 'secret'},
-        str(server_url / 'cookies' / 'later'): expected_later_cookies,
-    }
-    assert len(sessions) == 2
-    assert {cookie['name']: cookie['value'] for cookie in sessions[1].cookies.get_cookies_as_dicts()} == (
-        expected_later_cookies
-    )
+    assert navigation_cookies == {header_url: expected_cookies, other_url: {'consent': 'accepted'}}
+    assert fetch_cookies == navigation_cookies
+    # Unchanged header cookies are not copied into the session.
+    for session in sessions:
+        assert {cookie['name']: cookie['value'] for cookie in session.cookies.get_cookies_as_dicts()} == {
+            'consent': 'accepted'
+        }
 
 
 @pytest.mark.parametrize(
-    ('start_path', 'replace_headers', 'expected_later_cookies'),
+    ('start_path', 'replace_headers', 'expected_session_cookies'),
     [
-        pytest.param('set_cookies?auth=1', False, {'auth': '1'}, id='cookie-set-again-by-server-is-kept'),
+        pytest.param('cookies', False, {}, id='unchanged-cookie-is-not-copied'),
+        pytest.param('set_cookies?auth=1', False, {'auth': '1'}, id='cookie-set-again-by-server-is-copied'),
         pytest.param('cookies', True, {}, id='headers-replaced-in-handler'),
     ],
 )
-async def test_cookie_header_cleanup_after_request(
+async def test_cookie_header_cookie_is_copied_to_session_only_when_changed(
     server_url: URL,
     start_path: str,
     *,
     replace_headers: bool,
-    expected_later_cookies: dict[str, str],
+    expected_session_cookies: dict[str, str],
 ) -> None:
-    """Only the browser cookies set from the `Cookie` request header are removed, even if the server sets them again."""
-    crawler = PlaywrightCrawler(session_pool=SessionPool(max_pool_size=1), max_request_retries=0)
-    later_cookies: list[dict[str, str]] = []
+    """A `Cookie` request header cookie reaches the session only when the server or the page sets it."""
+    crawler = PlaywrightCrawler(use_incognito_pages=True, max_request_retries=0)
+    sessions: list[Session] = []
 
     @crawler.router.default_handler
     async def request_handler(context: PlaywrightCrawlingContext) -> None:
         assert context.session is not None
-        if context.request.label == 'later':
-            later_cookies.append((await context.response.json())['cookies'])
-            later_cookies.append(
-                {cookie['name']: cookie['value'] for cookie in context.session.cookies.get_cookies_as_dicts()}
-            )
-            return
+        sessions.append(context.session)
         if replace_headers:
             context.request.headers = HttpHeaders()
-        await context.add_requests([Request.from_url(str(server_url / 'cookies' / 'later'), label='later')])
 
     await crawler.run([Request.from_url(f'{server_url}{start_path}', headers={'Cookie': 'auth=1'})])
 
-    assert later_cookies == [expected_later_cookies, expected_later_cookies]
+    assert len(sessions) == 1
+    assert {cookie['name']: cookie['value'] for cookie in sessions[0].cookies.get_cookies_as_dicts()} == (
+        expected_session_cookies
+    )
 
 
-async def test_cookie_header_cookie_replaces_browser_cookie_for_the_request(server_url: URL) -> None:
-    """Without sessions, a browser cookie that a `Cookie` request header cookie replaced is restored after it."""
-    crawler = PlaywrightCrawler(use_session_pool=False, max_request_retries=0)
-    navigation_cookies: dict[str | None, dict[str, str]] = {}
-
-    @crawler.router.default_handler
-    async def request_handler(context: PlaywrightCrawlingContext) -> None:
-        navigation_cookies[context.request.label] = (await context.response.json())['cookies']
-        if context.request.label is None:
-            await context.add_requests(
-                [Request.from_url(str(server_url / 'cookies'), headers={'Cookie': 'auth=2'}, label='header')]
-            )
-        elif context.request.label == 'header':
-            await context.add_requests([Request.from_url(str(server_url / 'cookies' / 'later'), label='later')])
-
-    await crawler.run([str((server_url / 'set_cookies').with_query(auth='1'))])
-
-    assert navigation_cookies == {None: {'auth': '1'}, 'header': {'auth': '2'}, 'later': {'auth': '1'}}
-
-
-@pytest.mark.parametrize('browser_cookie', [None, 'auth=0'])
-@pytest.mark.parametrize('first_removed', [0, 1])
-async def test_cookie_header_cookies_of_concurrent_requests_are_removed(
-    server_url: URL, browser_cookie: str | None, first_removed: int
+@pytest.mark.parametrize(
+    ('use_incognito_pages', 'cookie_header', 'expected_warning'),
+    [
+        pytest.param(True, '__Host-token=abc', '__Host-token', id='cookie-rejected-by-browser'),
+        pytest.param(False, 'auth=secret', 'use_incognito_pages=True', id='shared-browser-context'),
+    ],
+)
+async def test_cookie_header_warning_is_logged_once(
+    server_url: URL,
+    caplog: pytest.LogCaptureFixture,
+    *,
+    use_incognito_pages: bool,
+    cookie_header: str,
+    expected_warning: str,
 ) -> None:
-    """When `Cookie` header cookies of concurrent requests replace each other, the browser cookie is restored."""
-    crawler = PlaywrightCrawler()
-    url = str(server_url / 'cookies')
-    async with async_playwright() as playwright:
-        browser = await playwright.chromium.launch()
-        page = await browser.new_page()
-        if browser_cookie:
-            await page.context.add_cookies([{'name': 'auth', 'value': '0', 'url': url}])
-        contexts = [
-            Mock(request=Request.from_url(url, headers={'Cookie': cookie_header}), page=page)
-            for cookie_header in ('auth=1', 'auth=2')
-        ]
-        for context in contexts:
-            await crawler._set_cookie_header_cookies(context, context.request.headers['cookie'])
-        for context in (contexts[first_removed], contexts[1 - first_removed]):
-            await crawler._remove_cookie_header_cookies(context)
-
-        browser_cookies = [f'{cookie["name"]}={cookie["value"]}' for cookie in await page.context.cookies(url)]
-        await browser.close()
-
-    assert browser_cookies == ([browser_cookie] if browser_cookie else [])
-
-
-async def test_rejected_cookie_header_cookie_is_logged_once(server_url: URL, caplog: pytest.LogCaptureFixture) -> None:
-    """A cookie of the `Cookie` request header that the browser rejects on every request is logged only once."""
-    crawler = PlaywrightCrawler(max_request_retries=0)
-    handled_urls: list[str] = []
+    """A `Cookie` request header that is not set in the browser on every request is logged only once."""
+    crawler = PlaywrightCrawler(use_incognito_pages=use_incognito_pages, max_request_retries=0)
+    navigation_cookies: list[dict[str, str]] = []
 
     @crawler.router.default_handler
     async def request_handler(context: PlaywrightCrawlingContext) -> None:
-        handled_urls.append(context.request.url)
+        navigation_cookies.append((await context.response.json())['cookies'])
 
     with caplog.at_level(logging.WARNING, logger='crawlee'):
         await crawler.run(
             [
-                Request.from_url(str(server_url / 'cookies' / str(i)), headers={'Cookie': '__Host-token=abc'})
+                Request.from_url(str(server_url / 'cookies' / str(i)), headers={'Cookie': cookie_header})
                 for i in range(3)
             ]
         )
 
-    assert len(handled_urls) == 3
-    warnings = [record for record in caplog.records if '__Host-token' in record.getMessage()]
+    assert navigation_cookies == [{}, {}, {}]
+    warnings = [record for record in caplog.records if expected_warning in record.getMessage()]
     assert len(warnings) == 1
-
-
-@pytest.mark.parametrize(
-    'use_incognito_pages',
-    [
-        pytest.param(True, id='closed-page-context'),
-        pytest.param(False, id='closed-browser'),
-    ],
-)
-async def test_cookie_header_request_with_closed_browser_is_retried(
-    server_url: URL, *, use_incognito_pages: bool
-) -> None:
-    """A request with a `Cookie` header whose browser context is closed during the request is retried."""
-    crawler = PlaywrightCrawler(max_request_retries=1, use_incognito_pages=use_incognito_pages)
-    handled_urls: list[str] = []
-
-    @crawler.pre_navigation_hook
-    async def close_on_first_try(context: PlaywrightPreNavCrawlingContext) -> None:
-        if context.request.retry_count == 0:
-            if use_incognito_pages:
-                await context.page.context.close()
-            else:
-                browser = context.page.context.browser
-                assert browser is not None
-                await browser.close()
-
-    @crawler.router.default_handler
-    async def request_handler(context: PlaywrightCrawlingContext) -> None:
-        handled_urls.append(context.request.url)
-
-    stats = await crawler.run([Request.from_url(str(server_url / 'cookies'), headers={'Cookie': 'auth=secret'})])
-
-    assert stats.requests_finished + stats.requests_failed == 1
-    assert stats.retry_histogram == [0, 1]
-    if use_incognito_pages:
-        assert handled_urls == [str(server_url / 'cookies')]
 
 
 async def test_custom_fingerprint_uses_generator_options(server_url: URL) -> None:

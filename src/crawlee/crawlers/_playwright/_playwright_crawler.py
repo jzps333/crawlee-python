@@ -40,7 +40,7 @@ if TYPE_CHECKING:
     from collections.abc import AsyncGenerator, Awaitable, Callable, Iterator, Mapping, Sequence
     from pathlib import Path
 
-    from playwright.async_api import Cookie, Page, Response
+    from playwright.async_api import Page, Response
     from typing_extensions import Unpack
 
     from crawlee import RequestTransformAction
@@ -150,8 +150,8 @@ class PlaywrightCrawler(
             headless: Whether to run the browser in headless mode.
                 This option should not be used if `browser_pool` is provided.
             use_incognito_pages: By default pages share the same browser context. If set to True each page uses its
-                own context that is destroyed once the page is closed or crashes. Use it when concurrent requests
-                carry their own cookies, such as a `Cookie` request header.
+                own context that is destroyed once the page is closed or crashes. A `Cookie` request header is set
+                in the browser only with this option.
                 This option should not be used if `browser_pool` is provided.
             navigation_timeout: Timeout for navigation (the process between opening a Playwright page and calling
                 the request handler)
@@ -160,8 +160,9 @@ class PlaywrightCrawler(
             kwargs: Additional keyword arguments to pass to the underlying `BasicCrawler`.
         """
         self._shared_navigation_timeouts: dict[int, SharedTimeout] = {}
-        # The browser cookies set from the `Cookie` header of each request, with the cookies they replaced.
-        self._cookie_header_cookies: dict[int, list[tuple[PlaywrightCookieParam, PlaywrightCookieParam | None]]] = {}
+        self._use_incognito_pages = bool(use_incognito_pages)
+        # The browser cookies set from the `Cookie` header of each request.
+        self._cookie_header_cookies: dict[int, list[PlaywrightCookieParam]] = {}
 
         if browser_pool:
             # Raise an exception if browser_pool is provided together with other browser-related arguments.
@@ -249,6 +250,7 @@ class PlaywrightCrawler(
             yield context
         finally:
             self._shared_navigation_timeouts.pop(request_id, None)
+            self._cookie_header_cookies.pop(request_id, None)
 
     def _build_pre_nav_context(
         self,
@@ -355,10 +357,6 @@ class PlaywrightCrawler(
             # Yield should be inside the browser_page_context.
             yield pre_navigation_context
 
-            # This runs after the later steps, also when navigation fails, and before the requests added by the
-            # handler are enqueued.
-            await self._remove_cookie_header_cookies(pre_navigation_context)
-
     async def _navigate(
         self,
         context: TPreNavContext,
@@ -383,21 +381,28 @@ class PlaywrightCrawler(
 
         context.register_deferred_cleanup(lambda: context.page.__aexit__(None, None, None))
 
-        request_host = URL(context.request.url).host_subcomponent
         if context.session:
             session_cookies = context.session.cookies.get_cookies_as_playwright_format()
             # A cookie without a domain applies to any domain, but a browser stores every cookie under one, so such
             # a cookie is set for the host of the request.
-            if request_host:
+            if request_host := URL(context.request.url).host_subcomponent:
                 for cookie in session_cookies:
                     if not cookie.get('domain'):
                         cookie['domain'] = request_host
             await self._update_cookies(context.page, session_cookies)
 
         headers: HttpHeaders | dict[str, str] = context.request.headers
-        if request_host and 'cookie' in headers:
-            await self._set_cookie_header_cookies(context, headers['cookie'])
-            headers = {name: value for name, value in headers.items() if name != 'cookie'}
+        if 'cookie' in headers:
+            if self._use_incognito_pages:
+                await self._set_cookie_header_cookies(context, headers['cookie'])
+                headers = {name: value for name, value in headers.items() if name != 'cookie'}
+            else:
+                self._logger_once.log(
+                    'A `Cookie` request header is set as browser cookies only when the crawler uses '
+                    '`use_incognito_pages=True`, where each request has its own browser context.',
+                    key='cookie_header_without_incognito_pages',
+                    level=logging.WARNING,
+                )
 
         if context.request.method != 'GET':
             # Call the notification only once
@@ -634,7 +639,7 @@ class PlaywrightCrawler(
             if not cookie.get('domain')
         }
         header_cookies = {
-            frozenset(cookie.items()) for cookie, _ in self._cookie_header_cookies.get(id(context.request), [])
+            frozenset(cookie.items()) for cookie in self._cookie_header_cookies.get(id(context.request), [])
         }
         changed_cookies = [
             cookie
@@ -671,33 +676,23 @@ class PlaywrightCrawler(
         await page.context.add_cookies([{**cookie} for cookie in cookies])
 
     async def _set_cookie_header_cookies(self, context: PlaywrightPreNavCrawlingContext, cookie_header: str) -> None:
-        """Set the cookies of a `Cookie` request header as browser cookies for the origin of the request.
+        """Set the cookies of a `Cookie` request header in the browser context of the page.
 
         A route cannot override the `Cookie` header, so its cookies are set in the browser instead. They are set after
-        the session cookies so that they win over a cookie with the same name, domain, and path, and they are removed
-        again after the request, unless they changed. Concurrent requests to the same host share them in a shared
-        browser context, so requests with their own cookies need `use_incognito_pages=True`.
+        the session cookies so that they replace a cookie with the same name, domain, and path. The context belongs to
+        this request only and is closed with its page, so the cookies don't reach other requests.
         """
         origin_url = f'{URL(context.request.url).origin()}/'
-        browser_context = context.page.context
-        # A cookie that a concurrent request set from its own `Cookie` header stands for the cookie it replaced.
-        header_cookies_in_use = {
-            frozenset(cookie.items()): replaced_cookie
-            for header_cookies in self._cookie_header_cookies.values()
-            for cookie, replaced_cookie in header_cookies
-        }
-        previous_cookies = _host_cookies_by_name(await browser_context.cookies(origin_url))
-        # An expiry marks the cookies, so a cookie that the server or the page sets again counts as changed, even
-        # with the same value.
+        # An expiry marks the cookies, so a cookie that the server or the page sets again counts as changed and is
+        # copied into the session, even with the same value.
         expires = time.time() + timedelta(days=1).total_seconds()
         header_cookie_names: set[str] = set()
         for name, value in _cookies_from_header(cookie_header):
-            header_cookie_names.add(name)
             try:
-                await browser_context.add_cookies(
+                await context.page.context.add_cookies(
                     [{'name': name, 'value': value, 'url': origin_url, 'expires': expires}]
                 )
-            except playwright.async_api.Error as exc:
+            except playwright.async_api.Error as exc:  # noqa: PERF203
                 # The browser rejects a cookie it could not receive from the origin, such as a `__Secure-` or
                 # `__Host-` cookie on plain HTTP. Each cookie is added on its own, so the others are still set.
                 self._logger_once.log(
@@ -705,47 +700,16 @@ class PlaywrightCrawler(
                     key=f'cookie_header_cookie_not_set:{name}',
                     level=logging.WARNING,
                 )
-        header_cookies: list[tuple[PlaywrightCookieParam, PlaywrightCookieParam | None]] = []
-        for name, cookie in _host_cookies_by_name(await browser_context.cookies(origin_url)).items():
-            previous_cookie = previous_cookies.get(name)
-            if name not in header_cookie_names or cookie == previous_cookie:
-                continue
-            if previous_cookie:
-                previous_cookie = header_cookies_in_use.get(frozenset(previous_cookie.items()), previous_cookie)
-            header_cookies.append((cookie, previous_cookie))
-        self._cookie_header_cookies[id(context.request)] = header_cookies
-
-    async def _remove_cookie_header_cookies(self, context: PlaywrightPreNavCrawlingContext) -> None:
-        """Remove the cookies of the `Cookie` request header from the browser context, unless they changed.
-
-        The cookies they replaced are restored. In a shared browser context, later requests of other sessions would
-        send them too otherwise. A closed or crashed context has no cookies left to remove, so the request fails or is
-        retried as without the header.
-        """
-        header_cookies = self._cookie_header_cookies.pop(id(context.request), [])
-        if not header_cookies:
-            return
-        try:
-            browser_cookies = {frozenset(cookie.items()) for cookie in await self._get_cookies(context.page)}
-            # Setting an expired cookie removes it. `clear_cookies` takes filters only since Playwright 1.43.
-            restored_cookies = [
-                replaced_cookie or {**cookie, 'expires': 1}
-                for cookie, replaced_cookie in header_cookies
-                if frozenset(cookie.items()) in browser_cookies
-            ]
-            if restored_cookies:
-                await self._update_cookies(context.page, restored_cookies)
-        except playwright.async_api.Error as exc:
-            context.log.debug('The `Cookie` request header cookies were not removed from the browser: %s', exc.message)
-
-
-def _host_cookies_by_name(cookies: Sequence[Cookie]) -> dict[str, PlaywrightCookieParam]:
-    """Return the host-only cookies with the path `/`, as `Cookie` request header cookies are set, by name."""
-    return {
-        cookie['name']: PlaywrightCookieParam(**cookie)
-        for cookie in cookies
-        if cookie.get('path') == '/' and not cookie.get('domain', '').startswith('.')
-    }
+            else:
+                header_cookie_names.add(name)
+        # Header cookies are host-only, with the path `/`.
+        self._cookie_header_cookies[id(context.request)] = [
+            PlaywrightCookieParam(**cookie)
+            for cookie in await context.page.context.cookies(origin_url)
+            if cookie['name'] in header_cookie_names
+            and cookie.get('path') == '/'
+            and not cookie.get('domain', '').startswith('.')
+        ]
 
 
 def _cookies_from_header(cookie_header: str) -> list[tuple[str, str]]:
